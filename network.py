@@ -287,7 +287,51 @@ if cpath.exists():
     flagged_n = sum(1 for c in contracts if c["flag"])
     if flagged_n:
         warnings.append(f"AFD contract list: {flagged_n} amount(s) in the 'thousand euro' column were read as euros (studies or technical assistance entered in euros, or values above 100,000); each is flagged in the contractor's panel.")
-# contractor nodes: one per firm, linked to AFD (financier), to the country of the contract and to the firm's member state
+for c in contracts:   # AFD's own contract list: every contract is paid with European public money
+    c.update({"paid": "European public money: AFD-financed contract (with EU financial participation)", "payer": "afd", "eu": True,
+              "src": "https://opendata.afd.fr/explore/dataset/liste-des-marches-finances-par-lafd-avec-la-participation-fi/"})
+
+# European firms found by the procurement scraper (national portals and World Bank awards), each with who paid:
+# European public money, or a national budget / World Bank credit (not European public money, shown apart)
+import io
+FZ = {"BJ", "BF", "CI", "GW", "ML", "NE", "SN", "TG", "CM", "CF", "TD", "CG", "GQ", "GA"}
+SCRAPER_DATA = "https://raw.githubusercontent.com/camilopallasco-arch/cfa-procurement-scraper/main/data/"
+NAT_CODE = {"france": "FR", "francaise": "FR", "germany": "DE", "allemagne": "DE", "belgium": "BE", "belgique": "BE", "spain": "ES", "espagne": "ES",
+            "italy": "IT", "italie": "IT", "portugal": "PT", "netherlands": "NL", "pays-bas": "NL", "denmark": "DK", "danemark": "DK", "sweden": "SE",
+            "luxembourg": "LU", "austria": "AT", "finland": "FI", "ireland": "IE", "greece": "GR", "poland": "PL", "czech republic": "CZ", "czechia": "CZ",
+            "slovakia": "SK", "hungary": "HU", "romania": "RO", "bulgaria": "BG", "croatia": "HR", "slovenia": "SI", "estonia": "EE", "latvia": "LV",
+            "lithuania": "LT", "cyprus": "CY", "malta": "MT"}
+PAYER = [(r"trust fund", "wbtf"), (r"\bAFD\b|Agence Fran", "afd"), (r"Union Europ|\bUE\b|\bFED\b|Commission Europ", "eu-intpa"),
+         (r"\bBEI\b|\bEIB\b|Banque Europ", "eib"), (r"\bKfW\b", "kfw-db"), (r"Enabel", "enabel")]
+scraped = 0
+for fname in ("relevant_for_review.csv", "context_european_firms.csv"):
+    try:
+        text = get(SCRAPER_DATA + fname, 120).decode("utf-8")
+    except Exception as e:
+        warnings.append(f"Procurement scraper results not read ({fname}: {e}); its European firms are left out this time.")
+        continue
+    for r in csv.DictReader(io.StringIO(text)):
+        if not re.search(r"European (?:firm|nationality)", r.get("flags", "")):
+            continue                               # only European winners become contractor balls
+        nat = next((NAT_CODE[w.strip().lower()] for w in re.split(r"[;,/]", r.get("winner_nationality", "")) if w.strip().lower() in NAT_CODE), None)
+        members, _ = contract_members(r.get("winner", ""), nat, plain)
+        ms = nat or next((m for _, m in members if m), None)
+        if not ms or r.get("country") not in FZ:
+            continue
+        amt, cur = (r.get("amount") or ""), (r.get("currency") or "")
+        v = int(amt) / 655.957 if amt.isdigit() and cur in ("XOF", "XAF") else (int(amt) if amt.isdigit() and cur == "EUR" else 0)
+        paid = r.get("paid_by") or ("European public money" if "European financier" in r.get("flags", "") else "Not European public money")
+        eu = paid.startswith("European public money") or paid.startswith("Shared")
+        payer = next((iid for rx, iid in PAYER if re.search(rx, paid)), None) if eu else None
+        contracts.append({"f": r.get("winner", "")[:90], "ms": ms, "nat": r.get("winner_nationality", "")[:40], "c": r["country"],
+                          "p": r.get("authority", "")[:140], "o": r.get("subject", "")[:160], "d": (r.get("published") or "")[:10],
+                          "v": round(v), "flag": False, "proj": r.get("reference", "")[:60], "paid": paid, "payer": payer, "eu": eu,
+                          "src": r.get("source_page") or r.get("pdf_url") or "", "amt_txt": "" if v or not amt else f"{amt} {cur}"})
+        scraped += 1
+print(f"{scraped} contracts won by European firms read from the procurement scraper")
+
+# contractor nodes: one per firm, linked to the institution that paid (only when it is European public money),
+# to the country of the contract and to the firm's member state
 firm_key = lambda f: "x:" + re.sub(r"[^a-z0-9]+", "-", plain(f).lower()).strip("-")[:60]
 for ct in contracts:
     members, n_parts = contract_members(ct["f"], ct["ms"], plain)
@@ -297,10 +341,13 @@ for ct in contracts:
         node(fid, "contractor", g, ms=m)
         val = ct["v"] / n_parts
         nodes[fid]["v"] += val
-        if "i:afd" in nodes:
-            l = links[("i:afd", fid)]; l["v"] += val; l["n"] += 1
+        nodes[fid]["eu_v"] = nodes[fid].get("eu_v", 0) + (val if ct.get("eu") else 0)
+        if ct.get("eu") and ct.get("payer") and ("i:" + ct["payer"]) in nodes:   # a European institution is linked only when it paid
+            l = links[("i:" + ct["payer"], fid)]; l["v"] += val; l["n"] += 1
         if ("c:" + ct["c"]) in nodes:
             l = links[(fid, "c:" + ct["c"])]; l["v"] += val; l["n"] += 1
+            if not ct.get("eu"):
+                l["others"] = l.get("others", 0) + val       # paid by a national budget or a World Bank credit
 for nid, n in list(nodes.items()):
     if n["k"] == "contractor" and n.get("ms"):
         node("m:" + n["ms"], "memberstate", MS_NAMES.get(n["ms"], n["ms"]))
@@ -704,7 +751,7 @@ document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
 // ---------- NETWORK
 const KIND = {institution:{c:t => css(TYPEVAR[t] || "--t-dfi"), label:"Institution"}, country:{c:(t,u) => css(u === "CEMAC" ? "--cemac" : "--waemu"), label:"Country"},
   memberstate:{c:() => css("--k-ms"), label:"Member state"}, sector:{c:() => css("--k-sec"), label:"Sector"}, agency:{c:() => css("--k-ag"), label:"Implementing agency (EU funds)"},
-  framework:{c:() => css("--k-fw"), label:"Framework (no amounts)"}, contractor:{c:() => css("--k-ct"), label:"Contractor (European firm, AFD-financed contract)"}};
+  framework:{c:() => css("--k-fw"), label:"Framework (no amounts)"}, contractor:{c:() => css("--k-ct"), label:"Contractor (European firm)"}};
 const layers = {memberstate:true, sector:false, agency:false, framework:false, contractor:false};
 const typeOn = Object.fromEntries(Object.keys(TYPEVAR).map(t => [t, true]));
 const lay = $("#layers");
@@ -722,7 +769,7 @@ function refreshPanel() {
   if (selected && nodeById[selected]) panel(nodeById[selected]); else netIntro();
 }
 $("#netlegend").innerHTML = Object.entries(KIND).map(([k,v]) => `<span><i class="sw" style="background:${k === "country" ? css("--waemu") : v.c()}"></i>${v.label}</span>`).join("") +
-  (USE3D ? `<span>Drag to rotate, scroll to zoom, hover to light up an actor, click for details. Grey lines: amount not published.</span>` : `<span>Size and line width follow euros. Drag a dot to pin it, double-click to release.</span>`);
+  (USE3D ? `<span>Drag to rotate, scroll to zoom, hover to light up an actor, click for details. Grey lines: amount not published. Sand lines: contracts paid by national budgets or World Bank credits, not European public money.</span>` : `<span>Size and line width follow euros. Drag a dot to pin it, double-click to release.</span>`);
 
 const svg = d3.select("#net"), g = svg.append("g"), gl = g.append("g"), gn = g.append("g");
 const zoom = d3.zoom().scaleExtent([0.2, 6]).on("zoom", e => g.attr("transform", e.transform));
@@ -778,7 +825,7 @@ function render3D(nodes, ls, rn, labelled) {
   nodes.forEach(n => { const p = prev[n.id]; if (p && p.x !== undefined) { n.x = n.fx = p.x; n.y = n.fy = p.y; n.z = n.fz = p.z; } });
   const hub = nodes.filter(n => groupOf(n) === "pfi").sort((a, b) => b.v - a.v)[0];   // the largest national institution (AFD) sits at the centre
   if (hub) { const [cx, cy, cz] = GROUP_POS.pfi; hub.x = hub.fx = cx; hub.y = hub.fy = cy; hub.z = hub.fz = cz; }
-  ls.forEach(l => { const s = nodeById[l.source], t = nodeById[l.target]; l.col = l.co ? "#f2e6ff" : (!l.v && !l.cs && !(t && t.k === "framework") && !(s && s.k === "memberstate" && t && t.k === "agency")) ? "#7f8c96" : l.cs ? css("--k-sec") : s && s.k === "institution" ? KIND.institution.c(s.t) : (s && s.k === "memberstate" && t && t.k === "agency") ? css("--k-ag") : "#6f8f9c"; });
+  ls.forEach(l => { const s = nodeById[l.source], t = nodeById[l.target]; l.col = (l.others && l.others >= l.v) ? "#d7a86e" : l.co ? "#f2e6ff" : (!l.v && !l.cs && !(t && t.k === "framework") && !(s && s.k === "memberstate" && t && t.k === "agency")) ? "#7f8c96" : l.cs ? css("--k-sec") : s && s.k === "institution" ? KIND.institution.c(s.t) : (s && s.k === "memberstate" && t && t.k === "agency") ? css("--k-ag") : "#6f8f9c"; });
   if (!G3) {
     G3 = ForceGraph3D({controlType: "orbit"})(el)
       .backgroundColor("#02060b").showNavInfo(false)
@@ -896,7 +943,7 @@ function derive() {
     add("m:" + owner, "i:" + i, v); addV("m:" + owner, v); });
   for (const c of (D.contracts || [])) {
     const yr = +String(c.d || "").slice(0, 4); if (!yr || yr < SINCE) continue;
-    for (const [g, m] of (c.g || [])) { const x = xkey(g), val = c.v / (c.parts || 1); addV(x, val); add("i:afd", x, val); add(x, "c:" + c.c, val); if (!L.has("m:" + m + "|" + x)) L.set("m:" + m + "|" + x, {s: "m:" + m, t: x, v: 0, n: 1}); }
+    for (const [g, m] of (c.g || [])) { const x = xkey(g), val = c.v / (c.parts || 1); addV(x, val); if (c.eu && c.payer) add("i:" + c.payer, x, val); add(x, "c:" + c.c, val); if (!c.eu) { const o = L.get(x + "|c:" + c.c); o.others = (o.others || 0) + val; } if (!L.has("m:" + m + "|" + x)) L.set("m:" + m + "|" + x, {s: "m:" + m, t: x, v: 0, n: 1}); }
   }
   // links without amounts stay: frameworks, agencies' member states, EBRD co-financing (if the EBRD has deals in the period)
   ALL_LINKS.filter(l => l.s.startsWith("f:") || l.t.startsWith("f:") || (l.s.startsWith("m:") && l.t.startsWith("a:")) || (l.co && inst.has("ebrd")))
@@ -914,7 +961,7 @@ function buildGraph() {
   const ok = new Set(ns.map(n => n.id));
   let ls = D.links.filter(l => ok.has(l.s) && ok.has(l.t))
     .filter(l => !(focusCountry && !layers.sector && l.t.startsWith("s:")))   // in country focus, sectors connect to that country only
-    .map(l => ({source:l.s, target:l.t, v:l.v, n:l.n, co:l.co, own:l.own}));
+    .map(l => ({source:l.s, target:l.t, v:l.v, n:l.n, co:l.co, own:l.own, others:l.others}));
   if (focusCountry) Object.entries(csecNow(focusCountry)).forEach(([sec, v]) => { if (ok.has("s:" + sec)) ls.push({source:"c:" + focusCountry, target:"s:" + sec, v, n:0, cs:true}); });
   const used = new Set(ls.flatMap(l => [l.source, l.target]));
   const nodes = ns.filter(n => used.has(n.id) || n.k === "country" || n.k === "memberstate" || n.k === "institution");
@@ -1019,11 +1066,18 @@ function panel(n) {
   } else if (n.k === "contractor") {
     const key = g => "x:" + g.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
     const cs = (D.contracts || []).filter(c => (c.g || []).some(([g]) => key(g) === n.id));
+    const eu = cs.filter(c => c.eu), others = cs.filter(c => !c.eu);
+    const sum = xs => xs.reduce((t, c) => t + (c.v || 0) / (c.parts || 1), 0);
     const ctry = [...new Set(cs.map(c => (D.countries[c.c] || {}).n || c.c))];
-    html += `<p class="hint">${esc(n.l)} won ${cs.length} contract${cs.length === 1 ? "" : "s"} financed by AFD (with EU financial participation) in ${ctry.map(esc).join(", ")}, alone or in consortia; subsidiaries are grouped under their parent company.</p><h3>Contracts</h3>` +
-      cs.sort((a, b) => b.v - a.v).map(c => `<div class="deal">${esc(c.o || c.p)}<div class="meta">${esc((D.countries[c.c] || {}).n || c.c)}${c.d ? ", signed " + esc(c.d) : ""} · project ${esc(c.p)} (${esc(c.proj)})</div>
-        <div class="meta">Contract holder: ${esc(c.f)} · <span class="amt">${fmt(c.v)}</span>${c.parts > 1 ? ` · ${c.parts} partners: share credited here ${fmt(c.v / c.parts)} (estimate)` : ""}${c.flag ? " · amount read as euros (entered in the thousand-euro column)" : ""}</div></div>`).join("") +
-      `<p class="hint">Source: AFD open data, contracts financed by AFD with EU financial participation. This dataset does not cover contracts financed by other lenders (for example the AfDB).</p>`;
+    html += `<p class="hint">${esc(n.l)} won ${cs.length} contract${cs.length === 1 ? "" : "s"} in ${ctry.map(esc).join(", ")}, alone or in consortia; subsidiaries are grouped under their parent company.</p>
+      <h3>Paid with European public money</h3><div class="big" style="font-size:20px">${fmt(sum(eu))}</div><div class="hint">${eu.length} contract${eu.length === 1 ? "" : "s"}</div>
+      <h3>Paid by others: national budgets, World Bank credits</h3><div class="big" style="font-size:20px;color:#d7a86e">${fmt(sum(others))}</div>
+      <div class="hint">${others.length} contract${others.length === 1 ? "" : "s"}. <b>Not European public money</b>: shown as context only, and drawn in sand-coloured lines on the network.</div>
+      <h3>Contracts</h3>` +
+      cs.sort((a, b) => (b.eu - a.eu) || (b.v - a.v)).map(c => `<div class="deal">${esc(c.o || c.p)}<div class="meta">${esc((D.countries[c.c] || {}).n || c.c)}${c.d ? ", " + esc(c.d) : ""}${c.proj ? " · " + esc(c.proj) : ""}</div>
+        <div class="meta" style="color:${c.eu ? "var(--accent)" : "#d7a86e"}"><b>Paid by:</b> ${esc(c.paid || "AFD (European public money)")}</div>
+        <div class="meta">Contract holder: ${esc(c.f)} · <span class="amt">${c.v ? fmt(c.v) : esc(c.amt_txt || "amount not published")}</span>${c.parts > 1 ? ` · ${c.parts} partners: share credited here ${fmt(c.v / c.parts)} (estimate)` : ""}${c.flag ? " · amount read as euros (entered in the thousand-euro column)" : ""}${c.src ? ` · <a href="${esc(c.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") +
+      `<p class="hint">Sources: AFD open data (contracts financed by AFD with EU participation) and the procurement scraper (national portals and World Bank awards). A firm is linked to a European institution only for contracts that institution paid.</p>`;
   } else if (n.k === "framework") {
     html += `<p class="hint">${esc(n.fk)}. Frameworks carry no amounts in this network: the money appears in the deals of the institutions involved.</p><h3>Linked to</h3>` +
       nb.map(([m]) => `<div class="deal">${esc(m.l)} <span class="meta">${esc(KIND[m.k].label)}</span></div>`).join("") + (n.src ? `<p><a href="${esc(n.src)}" target="_blank" rel="noopener">Source</a></p>` : "");

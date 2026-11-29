@@ -313,6 +313,10 @@ for fname in ("relevant_for_review.csv", "context_european_firms.csv"):
     for r in csv.DictReader(io.StringIO(text)):
         if not re.search(r"European (?:firm|nationality)", r.get("flags", "")):
             continue                               # only European winners become contractor balls
+        if r.get("id", "").startswith("AFDEU-"):
+            continue                               # AFD's co-financed contracts are already read above from AFD's own data
+        if r.get("id", "").startswith("FTS-"):
+            continue                               # EU-budget recipients (implementers, governments, UN agencies) are not contractors
         nat = next((NAT_CODE[w.strip().lower()] for w in re.split(r"[;,/]", r.get("winner_nationality", "")) if w.strip().lower() in NAT_CODE), None)
         members, _ = contract_members(r.get("winner", ""), nat, plain)
         ms = nat or next((m for _, m in members if m), None)
@@ -670,6 +674,14 @@ svg text{font-family:var(--sans)}
 .warn{font-size:12px;color:#ffc9a8;border:1px dashed #6b3a28;padding:6px 8px;margin-top:8px}
 .about{padding:24px 32px;overflow:auto;height:100%}
 .about > p,.about > ul:not(.actors),.about > h2:not(#actors){max-width:860px}
+.trgrad{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);height:22px;align-items:flex-end;padding:0 0 4px;margin:6px 0 4px;max-width:860px;background:linear-gradient(90deg,hsl(0,70%,48%),hsl(60,70%,48%) 50%,hsl(120,70%,48%)) bottom/100% 6px no-repeat}
+.trbars{max-width:860px;margin:6px 0 8px}
+.trrow{display:grid;grid-template-columns:minmax(140px,300px) 1fr 120px;gap:10px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line);font-size:13px}
+.trtrack{position:relative;height:12px;background:rgba(255,255,255,.06);border-radius:6px}
+.trfill{height:100%;border-radius:6px}
+.trbest{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--ink);opacity:.8}
+.trval{font-family:var(--mono);font-size:12.5px;text-align:right}
+@media (max-width:640px){.trrow{grid-template-columns:1fr 90px}.trtrack{grid-column:1/-1;grid-row:2}}
 .actors{list-style:none;padding:0;margin:4px 0 14px;columns:4 300px;column-gap:36px}
 .actors li{break-inside:avoid;padding:3px 0;border-bottom:1px solid var(--line);font-size:13px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .actors li .amt{margin-left:auto}
@@ -1262,6 +1274,30 @@ function noAmount(n) {   // why an actor shows no euro amount
   if (n.k === "memberstate" || n.k === "institution") return "deals recorded, amounts not published";
   return "no amount published";
 }
+// ---------- TRANSPARENCY: Publish What You Fund's DFI Transparency Index 2025, shown as a gradient from least to most transparent
+function transparencySection() {
+  const BEST = 60.3;   // most transparent non-sovereign institution assessed in 2025 (Asian Development Bank)
+  const rows = Object.entries(D.inst).map(([id, i]) => {
+    const m = String(i.tr || "").match(/([\d.]+)\/100/), sov = String(i.tr || "").match(/public-sector portfolio ([\d.]+)/);
+    return m ? {id, n: i.n, ms: i.ms, t: i.t, s: +m[1], sov: sov ? +sov[1] : null} : null;
+  }).filter(Boolean).sort((a, b) => b.s - a.s);
+  if (!rows.length) return "";
+  // red (0) -> amber (50) -> green (100)
+  const color = v => { const h = Math.round(Math.max(0, Math.min(100, v)) * 1.2); return `hsl(${h}, 70%, 48%)`; };
+  const assessed = new Set(rows.map(r => r.id));
+  const notAssessed = Object.entries(D.inst).filter(([id, i]) => !assessed.has(id) && D.deals.some(d => d.i === id))
+    .map(([, i]) => i.n).sort((a, b) => a.localeCompare(b, "fr", {sensitivity: "base"}));
+  return `<h2 id="transparency">Transparency of the institutions</h2>
+    <p>How openly each institution discloses what it finances, according to <a href="https://www.publishwhatyoufund.org/dfi-index/" target="_blank" rel="noopener">Publish What You Fund's DFI Transparency Index 2025</a> (score out of 100, private-sector portfolio). The less an institution discloses, the less this network can show: low scores help explain gaps in the data.</p>
+    <div class="trgrad" aria-hidden="true"><span>Least transparent</span><span>Most transparent</span></div>
+    <div class="trbars">` + rows.map(r => `<div class="trrow" title="${esc(r.n)}: ${r.s}/100${r.sov != null ? ` (public-sector portfolio: ${r.sov}/100)` : ""}">
+      <div class="trname">${esc(r.n.length > 46 ? r.n.slice(0, 44) + "…" : r.n)}</div>
+      <div class="trtrack"><div class="trfill" style="width:${r.s}%;background:${color(r.s)}"></div><div class="trbest" style="left:${BEST}%" title="Most transparent institution assessed: ${BEST}/100"></div></div>
+      <div class="trval">${r.s.toFixed(1)}${r.sov != null ? `<span class="meta"> · public ${r.sov.toFixed(1)}</span>` : ""}</div></div>`).join("") + `</div>
+    <p class="hint">The thin white mark shows the most transparent private-sector institution assessed in 2025 (the Asian Development Bank, ${BEST}/100). For the EIB and the EBRD, the score of their public-sector portfolio is shown too.</p>
+    ${notAssessed.length ? `<h3>Not assessed by the Index (${notAssessed.length})</h3><p class="hint">${notAssessed.map(esc).join(" · ")}</p>` : ""}`;
+}
+
 function actorDirectory() {
   const MSN = {FR:"France",DE:"Germany",NL:"Netherlands",BE:"Belgium",FI:"Finland",DK:"Denmark",SE:"Sweden",AT:"Austria",ES:"Spain",IT:"Italy",PT:"Portugal",
     PL:"Poland",CZ:"Czechia",SK:"Slovakia",HR:"Croatia",GR:"Greece",SI:"Slovenia",HU:"Hungary",RO:"Romania",BG:"Bulgaria",EE:"Estonia",LV:"Latvia",LT:"Lithuania",
@@ -1294,7 +1330,7 @@ $("#about").innerHTML = `<h2>About this tracker</h2>
   <li>Overlap %: for two institutions, the share of the country–sector combinations where at least one of them is active in which both are (0% to 100%; deals with unpublished amounts count as activity). Co-financed projects: the number of projects both finance, found by matching their deal titles (see below).</li>
   <li>Co-financed projects: deals by different institutions in the same country, within three years of each other, whose titles share distinctive words. The shared words are shown as evidence. This is a rule-based match: check the sources before citing a project as co-financed.</li>
   <li>Events: hand-checked, each with its source; the build tests every source link and lists any that fail under Events.</li></ul>
-  <h2>Data</h2><p>Tracker data dated ${esc(D.generated)}; this page built on ${esc(D.built)}. Every deal links to its source record.</p>` + actorDirectory();
+  <h2>Data</h2><p>Tracker data dated ${esc(D.generated)}; this page built on ${esc(D.built)}. Every deal links to its source record.</p>` + actorDirectory() + transparencySection();
 
 buildGraph();
 addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(buildGraph, 300); });
@@ -1324,7 +1360,7 @@ own_sources = [
      "licence": "ISC", "provides": "Draws the network, the matrix and the timeline."}]
 bundle = {"generated": generated, "built": TODAY.isoformat(), "site": TRACKER_SITE_URL or ("../" if IN_TRACKER else ""), "data_status": data_status,
           "own_sources": own_sources, "tracker_sources": T.get("sources", []), "tracker_checks": T.get("link_checks", {}),
-          "inst": {k: {"n": v["name"], "t": v["type"], "ms": v["member_state"]} for k, v in INST.items()},
+          "inst": {k: {"n": v["name"], "t": v["type"], "ms": v["member_state"], "tr": v.get("transparency", "")} for k, v in INST.items()},
           "countries": {k: {"n": v["name"], "u": v.get("union", "")} for k, v in COUNTRIES.items()},
           "nodes": list(nodes.values()), "links": [{"s": a, "t": b, **v} for (a, b), v in links.items()],
           "deals": list(deals.values()), "csec": csec, "ebrd": {"share": EBRD_EU_SHARE, "src": EBRD_SHARE_SRC}, "contracts": contracts, "mjac": mjac, "mco": mco, "pairn": pairn, "top": top, "matrix": matrix, "pairs": pair_detail, "cofin": cofin[:150],
